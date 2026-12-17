@@ -74,10 +74,11 @@ RUN sqlite3 --version \
 
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
-# Read-only: only checks .ready and failure markers, never kuma.db/tmpfs/WAL/SHM/sqlite3.
+# Read-only: checks .ready, the sync hold, and the sync failure marker; never
+# kuma.db/tmpfs/WAL/SHM/sqlite3.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
     CMD test -f /app/data/.ready \
-        && ! test -f /tmp/sync.failed \
-        && ! test -f /tmp/tmpfs_guard.failed
+        && ! test -f /app/data/.sync-hold \
+        && ! test -f /tmp/sync.failed
 
 ENTRYPOINT ["/entrypoint.sh"]
