@@ -1,14 +1,11 @@
 #!/bin/sh
-# In-container logic verification: run entrypoint.sh directly inside the test image
-# (tmpfs check bypassed, temp dirs). Invoked by ./test/run-docker.sh; not a host-local test.
+# In-container logic verification. Invoked by ./test/run-docker.sh; not a host-local test.
 #
 #   ./test/run-docker.sh
 #
 # Requires: sqlite3 and sqlite3_rsync (mandatory), provided by the image toolchain.
-# Note: the script under test uses fixed paths such as /tmp/sync.requested and
-# /tmp/sync.result, so run only one copy at a time; the failure marker uses a
-# test-only override in this run's temp directory to avoid interference with leftover
-# external processes.
+# Tests run a temporary copy of entrypoint.sh with path, loop-interval, and tmpfs-check
+# hooks injected; the production script keeps fixed paths and timing.
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -30,9 +27,21 @@ RSYNC="$(command -v sqlite3_rsync || true)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/kuma-ramdisk-test.XXXXXX")"
 trap 'pkill -f "$TMP/entrypoint.sh" 2>/dev/null; rm -rf "$TMP"' EXIT
 
-# Copy entrypoint to a temp directory: keeps the repository untouched and allows exact
-# process cleanup by path.
-cp "$EP_SRC" "$TMP/entrypoint.sh"
+# Build an isolated test copy with temp paths and a fast loop interval. The tmpfs
+# bypass is used only for normal tests; T1b sets ALLOW_NON_TMPFS=0 to exercise it.
+sed \
+  -e 's|^DATA_DIR="/app/data"|DATA_DIR="${DATA_DIR:-/app/data}"|' \
+  -e 's|^PERSIST_DIR="/persist"|PERSIST_DIR="${PERSIST_DIR:-/persist}"|' \
+  -e 's|^CHECK_INTERVAL=15|CHECK_INTERVAL="${CHECK_INTERVAL:-15}"|' \
+  "$EP_SRC" |
+  awk '
+    /^check_tmpfs\(\) \{/ {
+      print
+      print "  if [ \"${ALLOW_NON_TMPFS:-0}\" = 1 ]; then return 0; fi"
+      next
+    }
+    { print }
+  ' >"$TMP/entrypoint.sh"
 EP="$TMP/entrypoint.sh"
 LOG="$TMP/logs"
 mkdir -p "$LOG"
@@ -96,7 +105,7 @@ bad_sqlite_file() { # valid magic and size, but fails generic PRAGMA quick_check
 cleanup_procs() {
   pkill -f "$EP" 2>/dev/null || true
   rm -f /tmp/sync.requested /tmp/sync.result /tmp/sync.requested.tmp.* /tmp/sync.result.tmp.* 2>/dev/null || true
-  rm -f "$TMP/sync.failed" 2>/dev/null || true
+  rm -f "/tmp/sync.failed" 2>/dev/null || true
   sleep 0.2
 }
 
@@ -106,7 +115,6 @@ start() { # start <tag> <data_dir> <persist_dir> [env...]
   mkdir -p "$d" "$pd"
   ( cd "$d" && env DATA_DIR="$d" PERSIST_DIR="$pd" ALLOW_NON_TMPFS=1 \
       CHECK_INTERVAL=1 SYNC_INTERVAL_MIN=1 \
-      SYNC_FAIL_MARKER="$TMP/sync.failed" \
       "$@" sh "$EP" >"$LOG/$tag.log" 2>&1 & echo $! >"$LOG/$tag.pid" )
   sleep 0.3
 }
@@ -128,7 +136,7 @@ start t1 "$D" "$P"
 check "writes .ready"          "[ -f '$D/.ready' ]"
 check "does not write db-config.json"   "[ ! -e '$D/db-config.json' ]"
 check "no persistent DB on first start"      "grep -q 'restore: no persist db' '$LOG/t1.log'"
-check "failure marker not set at startup"    "[ ! -f '$TMP/sync.failed' ]"
+check "failure marker not set at startup"    "[ ! -f '/tmp/sync.failed' ]"
 check "no sync hold on first boot"           "[ ! -e '$D/.sync-hold' ]"
 fixture "$D/kuma.db" 2
 # Wait for initial sync after the DB stabilizes, up to 25s.
@@ -144,7 +152,6 @@ echo "== T1b Non-tmpfs directory: one-shot fail-fast, does not write .ready =="
 D="$TMP/t1b/data"; P="$TMP/t1b/persist"; mkdir -p "$D" "$P"
 cleanup_procs
 if env DATA_DIR="$D" PERSIST_DIR="$P" ALLOW_NON_TMPFS=0 \
-    SYNC_FAIL_MARKER="$TMP/sync.failed" \
     CHECK_INTERVAL=1 sh "$EP" >"$LOG/t1b.log" 2>&1; then
   rc=0
 else
@@ -163,7 +170,7 @@ check "restore succeeded"              "grep -q 'restore: ok' '$LOG/t2.log'"
 check ".ready present after restore"         "[ -f '$D/.ready' ]"
 check "restored tmpfs DB is intact"  "[ \"\$('$SQLITE' '$D/kuma.db' 'PRAGMA quick_check;')\" = ok ]"
 check "does not trigger immediate sync"        "! grep -q 'sync(rsync):' '$LOG/t2.log'"
-check "does not write legacy .initialized"   "[ ! -e '$D/.initialized' ]"
+check "does not write .initialized marker"   "[ ! -e '$D/.initialized' ]"
 check "no sync hold after restore"           "[ ! -e '$D/.sync-hold' ]"
 stop t2
 
@@ -202,12 +209,12 @@ fixture "$D/kuma.db" 1
 touch -d '2 hours ago' "$P/kuma.db"
 chmod 555 "$P"
 start t6 "$D" "$P"
-wait_for 120 "[ -f '$TMP/sync.failed' ]" || true
+wait_for 120 "[ -f '/tmp/sync.failed' ]" || true
 check "sync fails"              "grep -q 'sync(rsync): failed after 3 attempts' '$LOG/t6.log'"
-check "failure marker is set"         "[ -f '$TMP/sync.failed' ]"
+check "failure marker is set"         "[ -f '/tmp/sync.failed' ]"
 check "Kuma still gets .ready"        "[ -f '$D/.ready' ]"
 chmod 755 "$P"
-rm -f "$TMP/sync.failed"
+rm -f "/tmp/sync.failed"
 stop t6
 
 echo "== T6b Persistent DB path is a directory: degrade sidecar, Kuma still starts =="
@@ -217,7 +224,7 @@ sleep 1.5
 check "logs persist directory error"       "grep -q 'is a directory; leaving it untouched' '$LOG/t6b.log'"
 check "writes .ready"                      "[ -f '$D/.ready' ]"
 check "sets sync hold"                     "[ -f '$D/.sync-hold' ]"
-check "hold does not use sync.failed"      "[ ! -f '$TMP/sync.failed' ]"
+check "hold does not use sync.failed"      "[ ! -f '/tmp/sync.failed' ]"
 check "directory left untouched"           "[ -d '$P/kuma.db' ]"
 if sh "$EP" --sync-now >"$LOG/t6b-client.log" 2>&1; then rc=0; else rc=$?; fi
 check "manual sync blocked (nonzero)"      "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t6b-client.log'"
@@ -231,7 +238,7 @@ touch -d '2 hours ago' "$P/kuma.db" 2>/dev/null || true
 start t6c "$D" "$P"
 wait_for 100 "grep -q 'is a directory; refusing to sync' '$LOG/t6c.log' 2>/dev/null" || true
 check "logs directory sync refusal"      "grep -q 'is a directory; refusing to sync' '$LOG/t6c.log'"
-check "failure marker is set"            "[ -f '$TMP/sync.failed' ]"
+check "failure marker is set"            "[ -f '/tmp/sync.failed' ]"
 check "Kuma still gets .ready"           "[ -f '$D/.ready' ]"
 check "directory left untouched"         "[ -d '$P/kuma.db' ] && ! ls '$P/kuma.db'/kuma.db* >/dev/null 2>&1"
 stop t6c
@@ -263,7 +270,7 @@ check "old replica kept as corrupt copy"  "ls '$P'/kuma.db.corrupt-* >/dev/null 
 check "no temp replica left behind"         "! ls '$P'/kuma.db.tmp.* >/dev/null 2>&1"
 stop t8
 
-echo "== T8b Page size mismatch with 0-user source DB: reseeds (no user guard) =="
+echo "== T8b Page size mismatch with 0-user source DB: reseeds =="
 D="$TMP/t8b/data"; P="$TMP/t8b/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 1 8192
 fixture "$D/kuma.db" 0 4096
@@ -326,15 +333,15 @@ printf '#!/bin/sh\nexit 1\n' >"$TMP/shim/sqlite3_rsync"
 chmod +x "$TMP/shim/sqlite3_rsync"
 touch -d '2 hours ago' "$P/kuma.db"
 start t11 "$D" "$P" PATH="$TMP/shim:$PATH"
-wait_for 150 "[ -f '$TMP/sync.failed' ]" || true
+wait_for 150 "[ -f '/tmp/sync.failed' ]" || true
 check "logs rsync failure"             "grep -q 'sync(rsync): failed after 3 attempts' '$LOG/t11.log'"
 check "no fallback to full-database write"           "! grep -q 'sync(backup)' '$LOG/t11.log'"
-check "failure marker is set"               "[ -f '$TMP/sync.failed' ]"
+check "failure marker is set"               "[ -f '/tmp/sync.failed' ]"
 check "persistent DB unchanged"               "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
 check "persistent DB remains intact"                 "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ]"
 sleep 2
 check "failure waits for next period (no immediate retry)" "[ \"\$(grep -c 'sync(rsync): attempt 1 failed' '$LOG/t11.log')\" = 1 ] && [ \"\$(grep -c 'failed after 3 attempts' '$LOG/t11.log')\" = 1 ]"
-rm -f "$TMP/sync.failed"
+rm -f "/tmp/sync.failed"
 stop t11
 
 echo "== T12 0-user database may overwrite persistent DB with users =="
@@ -351,7 +358,7 @@ check "persistent DB monitor count becomes 0"  "[ \"\$('$SQLITE' '$P/kuma.db' 's
 check "no hold marker"                         "[ ! -e '$D/.sync-hold' ]"
 stop t12
 
-echo "== T12b Fewer-user database may overwrite persistent DB (no user guard) =="
+echo "== T12b Fewer-user database may overwrite persistent DB =="
 D="$TMP/t12b/data"; P="$TMP/t12b/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 2
 "$SQLITE" "$P/kuma.db" "INSERT INTO user(username) VALUES('admin2');"
@@ -379,8 +386,8 @@ check "old persistent DB page size unchanged"    "[ \"\$('$SQLITE' '$P/kuma.db' 
 check "old persistent DB data preserved"      "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 1 ]"
 check "old DB not quarantined"          "! ls '$P'/kuma.db.corrupt-* >/dev/null 2>&1"
 check "no temp replica left behind"        "! ls '$P'/kuma.db.tmp.* >/dev/null 2>&1"
-check "failure marker is set"        "[ -f '$TMP/sync.failed' ]"
-rm -f "$TMP/sync.failed"
+check "failure marker is set"        "[ -f '/tmp/sync.failed' ]"
+rm -f "/tmp/sync.failed"
 stop t13
 
 echo "== T13b Seed validation failure (generic quick_check): not published, old persist unchanged =="
@@ -407,8 +414,8 @@ check "rejects seed failing SQLite validation" "grep -q 'sync(rsync): seed faile
 check "bad seed not published"                "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA page_size;')\" = 8192 ] && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 1 ]"
 check "no old DB copy created"                "! ls '$P'/kuma.db.corrupt-* >/dev/null 2>&1"
 check "no temp replica left behind"           "! ls '$P'/kuma.db.tmp.* >/dev/null 2>&1"
-check "failure marker is set"                 "[ -f '$TMP/sync.failed' ]"
-rm -f "$TMP/sync.failed"
+check "failure marker is set"                 "[ -f '/tmp/sync.failed' ]"
+rm -f "/tmp/sync.failed"
 stop t13b
 
 echo "== T14 0-user template DB on first start syncs after stability (no admin wait) =="
@@ -472,10 +479,10 @@ start t17 "$D" "$P"
 sleep 1
 check "logs restore failure"             "grep -q 'restore: .*failed' '$LOG/t17.log'"
 check "does not quarantine corrupt PERSIST" "! ls '$P'/kuma.db.corrupt-* >/dev/null 2>&1"
-check "does not write legacy block marker"  "[ ! -f '$P/.restore-failed' ]"
+check "does not write .restore-failed marker" "[ ! -f '$P/.restore-failed' ]"
 check "writes .ready (Kuma would start)"    "[ -f '$D/.ready' ]"
 check "sets sync hold marker"               "[ -f '$D/.sync-hold' ]"
-check "hold does not use sync.failed"       "[ ! -f '$TMP/sync.failed' ]"
+check "hold does not use sync.failed"       "[ ! -f '/tmp/sync.failed' ]"
 check "persistent DB unchanged"             "cmp -s '$TMP/t17-orig.db' '$P/kuma.db'"
 # Simulate Kuma creating a fresh valid database while the hold is active.
 fixture "$D/kuma.db" 2
@@ -495,7 +502,7 @@ start t17b "$D" "$P"
 sleep 1.5
 check "restart skips restore (tmpfs persists)" "grep -q 'restore: skip (tmpfs db path already exists' '$LOG/t17b.log'"
 check "hold still present after restart"        "[ -f '$D/.sync-hold' ]"
-check "restart keeps hold health signal"       "[ -f '$D/.sync-hold' ] && [ ! -f '$TMP/sync.failed' ]"
+check "restart keeps hold health signal"       "[ -f '$D/.sync-hold' ] && [ ! -f '/tmp/sync.failed' ]"
 check ".ready still present"                    "[ -f '$D/.ready' ]"
 if sh "$EP" --sync-now >"$LOG/t17b-client.log" 2>&1; then rc=0; else rc=$?; fi
 check "manual sync still blocked after restart" "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t17b-client.log'"
@@ -510,7 +517,7 @@ sleep 1.5
 check "restore succeeds after tmpfs reset" "grep -q 'restore: ok' '$LOG/t17c.log'"
 check ".ready present"                     "[ -f '$D/.ready' ]"
 check "no stale .sync-hold"                "[ ! -e '$D/.sync-hold' ]"
-check "no failure marker"                  "[ ! -f '$TMP/sync.failed' ]"
+check "no failure marker"                  "[ ! -f '/tmp/sync.failed' ]"
 check "restored tmpfs DB intact"           "[ \"\$('$SQLITE' '$D/kuma.db' 'select count(*) from monitor;')\" = 3 ]"
 stop t17c
 
@@ -523,19 +530,19 @@ sleep 1.5
 check "restore succeeds and clears stale hold" "grep -q 'restore: ok' '$LOG/t17d.log' && [ ! -e '$D/.sync-hold' ]"
 check "logs hold cleared"                      "grep -q 'sync: hold cleared' '$LOG/t17d.log'"
 check ".ready present"                         "[ -f '$D/.ready' ]"
-check "no failure marker"                      "[ ! -f '$TMP/sync.failed' ]"
+check "no failure marker"                      "[ ! -f '/tmp/sync.failed' ]"
 stop t17d
 
-echo "== T17e Legacy /persist/.restore-failed is ignored =="
+echo "== T17e Existing /persist/.restore-failed is ignored =="
 D="$TMP/t17e/data"; P="$TMP/t17e/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 2
-printf 'legacy block marker\n' >"$P/.restore-failed"
+printf 'block marker\n' >"$P/.restore-failed"
 start t17e "$D" "$P"
 sleep 1.5
-check "restore succeeds despite legacy marker" "grep -q 'restore: ok' '$LOG/t17e.log'"
+check "restore succeeds despite marker"     "grep -q 'restore: ok' '$LOG/t17e.log'"
 check ".ready present"                         "[ -f '$D/.ready' ]"
 check "no sync hold"                           "[ ! -e '$D/.sync-hold' ]"
-check "no failure marker"                      "[ ! -f '$TMP/sync.failed' ]"
+check "no failure marker"                      "[ ! -f '/tmp/sync.failed' ]"
 check "restored DB intact"                     "[ \"\$('$SQLITE' '$D/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
 stop t17e
 
@@ -553,19 +560,18 @@ check "--accept-tmpfs-db exits 0"          "[ '$rc' = 0 ]"
 check "reports hold cleared"               "grep -q '^hold: cleared$' '$LOG/t18-client.log'"
 check "triggers successful sync"           "grep -q '^sync: ok$' '$LOG/t18-client.log'"
 check "hold marker removed"                "[ ! -e '$D/.sync-hold' ]"
-check "health failure marker cleared"      "[ ! -f '$TMP/sync.failed' ]"
+check "health failure marker cleared"      "[ ! -f '/tmp/sync.failed' ]"
 check "persistent DB replaced and intact"  "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ] && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
 check "no temp replica left behind"        "! ls '$P'/kuma.db.tmp.* >/dev/null 2>&1"
 stop t18
 
-echo "== T19 Fresh tmpfs DB with PERSIST users: no contended block; manual sync allowed =="
+echo "== T19 Fresh tmpfs DB with PERSIST users: manual sync allowed =="
 D="$TMP/t19/data"; P="$TMP/t19/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 3
 fixture "$D/kuma.db" 0
 "$SQLITE" "$D/kuma.db" "DELETE FROM user;"
 start t19 "$D" "$P"
 wait_for 30 "[ -f '$D/.ready' ]" || true
-check "no contended behavior"              "! grep -q contended '$LOG/t19.log'"
 check ".ready present"                     "[ -f '$D/.ready' ]"
 check "no hold marker"                     "[ ! -e '$D/.sync-hold' ]"
 check "recent PERSIST waits for interval before auto sync" "! grep -q 'sync(rsync):' '$LOG/t19.log'"
@@ -586,7 +592,7 @@ check "manual sync exits 0"              "[ '$rc' = 0 ]"
 check "manual sync prints sync: ok"      "grep -q '^sync: ok$' '$LOG/t20-client.log'"
 check "persistent DB updated to 3 monitors" "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 3 ]"
 check "persistent DB remains intact"     "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ]"
-check "result file is plain status (no ID fields)" "[ \"\$(cat /tmp/sync.result 2>/dev/null)\" = ok ] && ! grep -q '=' /tmp/sync.result"
+check "result file is plain status"          "[ \"\$(cat /tmp/sync.result 2>/dev/null)\" = ok ] && ! grep -q '=' /tmp/sync.result"
 check "request marker removed after processing" "[ ! -e /tmp/sync.requested ]"
 stop t20
 
@@ -600,7 +606,7 @@ check "manual sync prints sync: skipped"  "grep -q '^sync: skipped$' '$LOG/t21-c
 check "no persistent DB created"          "[ ! -f '$P/kuma.db' ]"
 stop t21
 
-echo "== T22 Legacy .initialized is ignored (no contended/block; sync proceeds) =="
+echo "== T22 Existing .initialized marker is ignored; sync proceeds =="
 D="$TMP/t22/data"; P="$TMP/t22/persist"; mkdir -p "$D" "$P"
 fixture "$D/kuma.db" 2
 fixture "$P/kuma.db" 1
@@ -608,7 +614,6 @@ fixture "$P/kuma.db" 1
 touch -d '2 hours ago' "$P/kuma.db"
 start t22 "$D" "$P"
 wait_for 100 "grep -q 'sync(rsync): ok' '$LOG/t22.log' 2>/dev/null" || true
-check "no contended behavior"             "! grep -q contended '$LOG/t22.log'"
 check ".ready present"                    "[ -f '$D/.ready' ]"
 check "restore skipped existing tmpfs DB" "grep -q 'restore: skip (tmpfs db path already exists' '$LOG/t22.log'"
 check "sync proceeds normally"            "grep -q 'sync(rsync): ok' '$LOG/t22.log' && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
@@ -661,7 +666,7 @@ check "persistent DB untouched"                     "[ \"\$('$SQLITE' '$P/kuma.d
 check "no sync occurred"                            "! grep -q 'sync(rsync):' '$LOG/t24.log'"
 stop t24
 
-echo "== T25 Fixed manual markers: stale result cleared, empty request accepted, no ID fields =="
+echo "== T25 Fixed manual markers: stale result cleared, empty request accepted =="
 D="$TMP/t25/data"; P="$TMP/t25/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 1
 fixture "$D/kuma.db" 2

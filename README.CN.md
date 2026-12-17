@@ -11,7 +11,7 @@
 - **内存数据库：** 两个容器共享挂载到 `/app/data` 的 `kuma-data-ramdisk` tmpfs，数据库、WAL 和 SHM 文件均不写入闪存。
 - **一致性同步：** 同步容器将运行中的数据库一致地复制到 `./uptime-kuma/data/kuma.db`。
 - **启动放行、同步保守：** tmpfs 运行环境就绪（`/app/data/.ready`）后 Kuma 即可启动。若恢复已有持久化数据库失败，Kuma 仍会启动，但自动同步会暂停（`.sync-hold`），直到操作者显式接受当前 tmpfs 数据库。
-- **不耦合 Kuma 表结构：** 校验与同步都将数据库视为通用 SQLite 文件，不使用 Uptime Kuma 表或用户账号作为守卫条件。
+- **通用 SQLite 处理：** 校验与同步将数据库视为 SQLite 文件，不依赖 Uptime Kuma 的表结构或账号。
 - **低写入：** 周期同步、信号触发的最终同步和手动 `--sync-now` 避免不必要的闪存写入。
 - **开箱即用：** Docker Compose 已配置两个服务、启动包装器和 tmpfs 卷；健康检查由镜像定义；无需单独的初始化命令，也不需要访问 Docker socket。
 
@@ -91,7 +91,7 @@ docker exec kuma-db-ramdisk /entrypoint.sh --accept-tmpfs-db
 同步容器启动时仅在 `/app/data` 不是 tmpfs，或 WAL/SHM 路径是目录时立即失败。它会在写入 `/app/data/.ready` 前尝试恢复持久化数据库，但 `.ready` 只表示 tmpfs 运行环境已就绪，不代表数据库有效或恢复成功。已存在的 tmpfs 数据库路径（包括无效文件或符号链接）会原样留给 Kuma，绝不会被自动替换；仅当该路径不存在时才尝试恢复：
 
 - 若持久化数据库也不存在，则按正常首次启动处理。
-- 若持久化数据库存在，同步容器通过 `sqlite3 .backup` 将其快照到临时文件，进行通用 SQLite 校验（常规文件、魔数、大小至少 4096 字节、`PRAGMA quick_check`；不检查 Uptime Kuma 表），再原子安装到 tmpfs 并清理旧 sidecar 文件。
+- 若持久化数据库存在，同步容器通过 `sqlite3 .backup` 将其快照到临时文件，进行通用 SQLite 校验（常规文件、魔数、大小至少 4096 字节、`PRAGMA quick_check`），再原子安装到 tmpfs 并清理旧 sidecar 文件。
 - 若恢复失败，持久化数据库保持原样，Kuma 仍可启动，并在 `.ready` 之前写入 `/app/data/.sync-hold`。
 
 暂停标记存在期间，周期同步、`SIGTERM`/`SIGINT` 最终同步和 `--sync-now` 都会被阻止；健康检查会显示降级，但不会移除 `.ready`。该标记在 tmpfs 卷保留期间跨同步容器重启仍然有效；成功恢复或显式执行 `--accept-tmpfs-db` 会将其清除。重置 tmpfs 卷可重新尝试从持久化数据库恢复：
@@ -102,7 +102,7 @@ docker volume rm kuma-ramdisk_kuma-data-ramdisk
 docker compose -f docker-compose.init.yml up -d
 ```
 
-单独停止或崩溃 Kuma 不会通知同步容器。运行时把数据库视为通用 SQLite，不依赖 Uptime Kuma 表或账号：任何有效的数据库都可以恢复或同步，新创建的数据库在文件技术稳定后即可同步。
+单独停止或崩溃 Kuma 不会通知同步容器。运行时把数据库视为通用 SQLite：任何有效的数据库都可以恢复或同步，新创建的数据库在文件技术稳定后即可同步。
 
 宿主机 `./uptime-kuma/data/kuma.db` 是同步副本，不是带版本或受保护的备份；请另行保留外部备份。恢复失败后，由操作者通过 `--accept-tmpfs-db`（或有意重置 tmpfs）决定采用哪一份数据库。
 

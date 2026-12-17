@@ -5,9 +5,8 @@
 set -eu
 
 # ---- Paths ----
-# DATA_DIR/PERSIST_DIR can be overridden for local verification; do not change in production.
-DATA_DIR="${DATA_DIR:-/app/data}"
-PERSIST_DIR="${PERSIST_DIR:-/persist}"
+DATA_DIR="/app/data"
+PERSIST_DIR="/persist"
 DB="$DATA_DIR/kuma.db"
 WAL="$DATA_DIR/kuma.db-wal"
 SHM="$DATA_DIR/kuma.db-shm"
@@ -19,24 +18,20 @@ PERSIST_DB="$PERSIST_DIR/kuma.db"
 READY_FILE="$DATA_DIR/.ready"
 # .sync-hold: restoring an existing persistent DB failed; automatic sync must not
 # overwrite that persistent DB from the current tmpfs DB until explicit acceptance
-# with `--accept-tmpfs-db`. Legacy .initialized and /persist/.restore-failed are ignored.
+# with `--accept-tmpfs-db`.
 SYNC_HOLD_FILE="$DATA_DIR/.sync-hold"
 SYNC_REQUEST_FILE="/tmp/sync.requested"
 SYNC_RESULT_FILE="/tmp/sync.result"
-# Production marker paths are fixed; overrides are test-only isolation hooks.
-SYNC_FAIL_MARKER="${SYNC_FAIL_MARKER:-/tmp/sync.failed}"
+SYNC_FAIL_MARKER="/tmp/sync.failed"
 
 SYNC_INTERVAL_MIN="${SYNC_INTERVAL_MIN:-60}"     # Periodic sync interval (minutes)
-# Test-only/internal overrides; not production settings.
-CHECK_INTERVAL="${CHECK_INTERVAL:-15}"            # Main loop interval (seconds)
-ALLOW_NON_TMPFS="${ALLOW_NON_TMPFS:-0}"
+CHECK_INTERVAL=15                                # Main loop interval (seconds)
 
 log() { echo "[$(date -Is)] $*"; }
 
 run_sync_client() {
-  # Simple fixed-marker protocol: concurrent clients are unsupported and may
-  # share a result. Clear any stale result, atomically publish the fixed
-  # request marker, then wait for the server's plain-status result file.
+  # Clear any stale result, atomically publish the fixed request marker, then
+  # wait for the server's plain-status result file.
   req_tmp="$SYNC_REQUEST_FILE.tmp.$$"
   rm -f "$SYNC_RESULT_FILE" 2>/dev/null || true
 
@@ -123,17 +118,7 @@ normalize_uint() {
   printf '%s\n' "$value"
 }
 
-# Test-only override for fast local tests; production tick is 15s.
-CHECK_INTERVAL="$(normalize_uint CHECK_INTERVAL "${CHECK_INTERVAL:-}" 15 1 3600)"
-# Production tunable.
 SYNC_INTERVAL_MIN="$(normalize_uint SYNC_INTERVAL_MIN "${SYNC_INTERVAL_MIN:-}" 60 1 525600)"
-# Test-only: bypass the tmpfs check for local verification.
-case "${ALLOW_NON_TMPFS:-0}" in
-  1) ALLOW_NON_TMPFS=1 ;;
-  0|'') ALLOW_NON_TMPFS=0 ;;
-  *) warn "invalid ALLOW_NON_TMPFS=$ALLOW_NON_TMPFS (expect 0/1); use 0"; ALLOW_NON_TMPFS=0 ;;
-esac
-
 SYNC_INTERVAL_SEC=$((SYNC_INTERVAL_MIN * 60))
 
 # Signals may arrive before bootstrap completes: initialize safe defaults for
@@ -307,10 +292,6 @@ restore_from_sync() {
 
 check_tmpfs() {
   mkdir -p "$DATA_DIR"
-  if [ "$ALLOW_NON_TMPFS" = "1" ]; then
-    log "WARN: ALLOW_NON_TMPFS=1 (tmpfs check bypassed; local testing only)"
-    return 0
-  fi
   fs_type="$(awk -v p="$DATA_DIR" '$2==p{print $3}' /proc/mounts | head -n1)"
   if [ "$fs_type" != "tmpfs" ] && [ "$fs_type" != "ramfs" ]; then
     log "ERROR: $DATA_DIR not on tmpfs (fs=$fs_type); refusing to start"
@@ -369,8 +350,7 @@ seed_persist_db() {
   fi
 
   size_bytes="$(stat_size "$tmp_rep")"
-  # Same as the legacy full-database write: mv only makes the directory entry replacement
-  # atomic, so flush to disk before power loss.
+  # Flush the replacement before the atomic rename to reduce power-loss risk.
   if ! sync 2>/dev/null; then
     log "sync(rsync): seed flush failed before finalize (dst=$tmp_rep)"
     cleanup_seed_files
@@ -411,8 +391,8 @@ seed_persist_db() {
 }
 
 sync_db_rsync() {
-  # Use sqlite3_rsync only; failures never fall back to full-database backup (the main loop
-  # retries at the next scheduled interval and exposes the failure marker).
+  # Use sqlite3_rsync only; failures surface via the failure marker and the
+  # next scheduled attempt.
   if [ -d "$PERSIST_DB" ]; then
     log "sync(rsync): ERROR $PERSIST_DB is a directory; refusing to sync"
     return 1
@@ -539,10 +519,8 @@ tick_sync() {
     return 0
   fi
 
-  # Simple scheduling: one in-memory last-attempt timestamp. Periodic sync is due
-  # once SYNC_INTERVAL_SEC has passed since the last attempt (success, skip, or
-  # failure); failures do not schedule any extra/backoff retry. Manual requests
-  # bypass the schedule.
+  # Periodic sync is due once SYNC_INTERVAL_SEC has passed since the last
+  # attempt (success, skip, or failure). Manual requests bypass the schedule.
   if [ "$manual" != "1" ] && [ $((now_ts - last_attempt_ts)) -lt "$SYNC_INTERVAL_SEC" ]; then
     return 0
   fi

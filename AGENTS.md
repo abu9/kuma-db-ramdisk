@@ -20,10 +20,9 @@ documentation is [`README.CN.md`](README.CN.md).
   `.ready` means only that the tmpfs runtime is ready. A failed restore of an
   existing PERSIST still lets Kuma start but sets `/app/data/.sync-hold`, so
   automatic sync cannot overwrite PERSIST until explicit acceptance.
-- Do not couple the sidecar to Uptime Kuma schema or business logic (`user`
-  table, admin account, user counts). Validate and sync generic SQLite only.
-  PERSIST is a replica, not a versioned or protected backup; recommend external
-  backups.
+- Sidecar validation and sync handle generic SQLite only, independent of
+  Uptime Kuma schema or accounts. PERSIST is a replica, not a versioned or
+  protected backup; recommend external backups.
 - Prefer fewer writes: avoid short sync intervals, redundant logging, and
   frequent fsyncs. WAL size is not a write-volume metric.
 
@@ -38,13 +37,13 @@ documentation is [`README.CN.md`](README.CN.md).
   the image healthcheck; no runtime `curl`; build smoke tests cover rsync and
   `.backup`.
 - `entrypoint.sh`: single-file POSIX sh runtime: bootstrap/restore, sync hold,
-  periodic and signal sync, fixed-marker `--sync-now` / `--accept-tmpfs-db`
-  protocol, failure marker.
+  periodic and signal sync, `--sync-now` / `--accept-tmpfs-db` protocol, failure
+  marker. Production paths are fixed at `/app/data` and `/persist`.
 - `kuma-wrapper/kuma-entrypoint.sh`: waits for `.ready` with no timeout, logs
   every 30s, exits on signals while waiting, then executes
   `/usr/bin/dumb-init -- "$@"`.
-- `test/run-tests.sh`: in-container logic tests; no Python dependency; uses
-  test-only overrides and fixed `/tmp/sync.requested` / `/tmp/sync.result`.
+- `test/run-tests.sh`: in-container logic tests; no Python dependency; patches a
+  temporary copy of `entrypoint.sh` for isolated paths and a fast loop interval.
 - `test/run-docker.sh`: builds the image and runs `run-tests.sh` as non-root.
 - `test/run-wrapper-image.sh`: uses local `2-slim` or `KUMA_IMAGE` to verify the
   wrapper and a fresh empty tmpfs with `UPTIME_KUMA_DB_TYPE=sqlite`.
@@ -84,11 +83,9 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   `db_sane`, atomically install it, remove stale DB sidecars, and clear any
   stale hold.
 - If restore fails while PERSIST exists, leave PERSIST untouched, set
-  `/app/data/.sync-hold` before `.ready`, and let Kuma start. Do not quarantine
-  PERSIST during restore.
+  `/app/data/.sync-hold` before `.ready`, and let Kuma start.
 - After `.ready`, Kuma creates a missing DB from its image template. Sync waits
-  only for technical file stability (first DB mtime age >= 10s), not for Kuma
-  accounts or schema.
+  for technical file stability (first DB mtime age >= 10s).
 
 ## Locked invariants
 
@@ -109,20 +106,19 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   template DB itself. WAL/SHM are never pre-created, chowned, or chmodded;
   bootstrap only ensures they are not directories.
 - Restore uses `sqlite3 .backup` only when the tmpfs DB path is absent. Never
-  replace or move an existing tmpfs path. `db_sane` is generic SQLite validation
-  (regular file, magic, size >= 4096, `PRAGMA quick_check`), with no Kuma table
-  or schema requirement. Use it for restore temp snapshots, seed/rebuild temp
-  output, and post-retry PERSIST diagnosis. Never add a full `quick_check` before
-  every successful incremental `sqlite3_rsync`.
-- Sync uses only `sqlite3_rsync`; no whole-database fallback. Each sync makes up
-  to 3 attempts, 1 second apart. Scheduling uses one in-memory last-attempt
+  replace or move an existing tmpfs path. `db_sane` performs generic SQLite
+  validation (regular file, magic, size >= 4096, `PRAGMA quick_check`) for
+  restore temp snapshots, seed/rebuild temp output, and post-retry PERSIST
+  diagnosis. Do not add a full `quick_check` before every successful incremental
+  `sqlite3_rsync`.
+- Sync uses only `sqlite3_rsync`. Each sync makes up to 3 attempts, 1 second
+  apart. Scheduling uses one in-memory last-attempt
   timestamp and `SYNC_INTERVAL_MIN`: periodic sync runs at most once per
   interval; skipped or failed attempts wait for the next normal interval.
   Manual sync runs immediately and updates the timestamp. A restored DB waits
   one interval before periodic write-back; a first Kuma-created DB becomes due
   after the 10s stability check. Restart derives the schedule from PERSIST mtime
-  when present. There is no persistent sync-state file. A failed sync writes
-  `/tmp/sync.failed`; success clears it.
+  when present. A failed sync writes `/tmp/sync.failed`; success clears it.
 - Seeding or rebuilding writes `/persist/kuma.db.tmp.$$` (never `/tmp`), rejects
   a directory at PERSIST, validates the temp file with `db_sane`, flushes it
   with `sync`, hard-links an existing DB to `kuma.db.corrupt-<ts>`, atomically
@@ -130,15 +126,11 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   Page-size mismatch triggers a reseed. If a failed sync leaves PERSIST failing
   `db_sane`, reseed; otherwise treat it as a normal failure. The source is not
   fully validated before incremental sync (only `magic_ok`).
-- Never inspect Kuma's `user` table, admin existence, or user counts. A 0-user
-  DB may overwrite PERSIST. Legacy `.initialized` and `.restore-failed` files
-  are ignored.
 - `/app/data/.sync-hold` in tmpfs means a restore of existing PERSIST failed;
   automatic sync must not overwrite PERSIST. It blocks periodic, manual, and
   `SIGTERM`/`SIGINT` sync. It survives sidecar container restart while tmpfs
-  persists and is cleared only by successful restore or explicit
-  `--accept-tmpfs-db`; never clear it automatically on DB creation or sync
-  attempts. `--sync-now` alone never bypasses it.
+  persists and is cleared by successful restore or explicit
+  `--accept-tmpfs-db`. `--sync-now` does not bypass it.
 - Manual sync uses fixed request/result markers: the client clears stale
   `/tmp/sync.result`, atomically creates `/tmp/sync.requested`, waits up to 300s
   for `/tmp/sync.result`, prints `sync: <status>`, and exits 0 only for `ok`.
@@ -155,19 +147,19 @@ check_tmpfs -> rm .ready -> sweep stale temp files
 - Do not reintroduce runtime writes to `db-config.json`, `DB_UID`/`DB_GID`,
   runtime chown/chmod of WAL/SHM, tool-existence wait loops, or runtime `curl`.
 - Do not change tmpfs mode to `1777` or add a fixed tmpfs size cap.
-- Do not add a backup sync engine, `SYNC_ENGINE`, or whole-database fallback.
+- Do not add another sync engine or whole-database fallback.
 - Do not remove the `.ready` gate, override the image healthcheck in Compose, or
   make health check depend on `kuma.db`. Do not make `.ready` depend on database
   content, validity, restore success, or PERSIST state.
 - Do not pre-create WAL/SHM or switch restore from `.backup` to `cp`.
-- Do not automatically replace or move an existing tmpfs DB path, or validate
-  and quarantine PERSIST during restore.
-- Do not reintroduce `.initialized`, restore-failure startup blocking,
-  `contended`, or any Kuma `user` table query, admin wait, or user-count guard.
+- Do not replace or move an existing tmpfs DB path, or validate and quarantine
+  PERSIST during restore.
+- Do not query Uptime Kuma schema or accounts, or block Kuma startup based on
+  database content.
 - Do not let periodic, manual, or signal sync bypass `.sync-hold`; do not let
   `--sync-now` clear the hold.
-- Do not require a Kuma user table in `db_sane` or add a full `quick_check` before
-  every successful incremental `sqlite3_rsync`.
+- Do not add a full `quick_check` before every successful incremental
+  `sqlite3_rsync`.
 - Do not move seed temp files out of `/persist` or restore `docker.sock` mounts,
   monitor labels, or Docker event watches.
 
@@ -180,7 +172,7 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   keep `README.CN.md` updated with `README.md` and this file.
 - Preserve low-write defaults; justify any added persistent writes.
 - Keep production config to `SYNC_INTERVAL_MIN` plus Kuma's
-  `UPTIME_KUMA_DB_TYPE=sqlite`; test-only overrides remain internal.
+  `UPTIME_KUMA_DB_TYPE=sqlite`.
 - SQLite upgrades: update `SQLITE_VERSION`, `SQLITE_RELEASE`, and `SQLITE_YEAR`,
   then run `./test/run-docker.sh`.
 - Uptime Kuma upgrades: recheck `/usr/bin/dumb-init`, default `CMD`,

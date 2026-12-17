@@ -11,7 +11,7 @@ Run Uptime Kuma with `/app/data` on a Docker-managed tmpfs volume so SQLite keep
 - **RAM-backed database:** Both containers share the `kuma-data-ramdisk` tmpfs at `/app/data`, keeping the database, WAL, and SHM files off flash storage.
 - **Consistent copies:** A sidecar copies the live database consistently to `./uptime-kuma/data/kuma.db`.
 - **Fail-open startup, fail-closed sync:** Kuma starts once the tmpfs runtime environment is ready (`/app/data/.ready`). If restoring an existing persistent database fails, Kuma still starts while automatic synchronization is paused (`.sync-hold`) until the operator explicitly accepts the current tmpfs database.
-- **No Kuma schema coupling:** Checks and sync treat the database as a generic SQLite file; there are no Uptime Kuma table or user-account guards.
+- **Generic SQLite handling:** Validation and synchronization operate on the database as a SQLite file, independent of Uptime Kuma schema or accounts.
 - **Low-write design:** Periodic sync, signal-driven final sync, and manual `--sync-now` avoid unnecessary flash writes.
 - **Self-contained stack:** Docker Compose wires both services, the wrapper, and the tmpfs volume; the image defines the health check, and no separate init command or Docker socket access is needed.
 
@@ -91,7 +91,7 @@ Only the sidecar mounts the persistent database; `db-config.json` stays in tmpfs
 On startup, the sidecar fails fast only when `/app/data` is not tmpfs or when a WAL/SHM path is a directory. It attempts to restore the persistent database before writing `/app/data/.ready`, but `.ready` means only that the tmpfs runtime environment is ready; it does not assert database validity or restore success. An existing tmpfs database path (including an invalid file or a symlink) is left untouched for Kuma and is never replaced automatically. Restore is attempted only when the tmpfs database path is absent:
 
 - If no persistent database exists either, startup is a normal first boot.
-- If a persistent database exists, the sidecar snapshots it with `sqlite3 .backup` to a temporary file, validates generic SQLite sanity (regular file, magic, size at least 4096 bytes, `PRAGMA quick_check`; no Uptime Kuma table checks), atomically installs it into tmpfs, and removes stale sidecars.
+- If a persistent database exists, the sidecar snapshots it with `sqlite3 .backup` to a temporary file, validates generic SQLite sanity (regular file, magic, size at least 4096 bytes, `PRAGMA quick_check`), atomically installs it into tmpfs, and removes stale sidecars.
 - If that restore fails, the persistent database is left untouched, Kuma still starts, and `/app/data/.sync-hold` is written before `.ready`.
 
 While the hold exists, periodic sync, `SIGTERM`/`SIGINT` final sync, and `--sync-now` are blocked, and the health check is degraded without removing `.ready`. The hold survives a sidecar restart while the tmpfs volume persists; it is cleared by a successful restore or by explicit `--accept-tmpfs-db`. Reset the tmpfs volume to retry restore from the persistent database:
@@ -102,7 +102,7 @@ docker volume rm kuma-ramdisk_kuma-data-ramdisk
 docker compose -f docker-compose.init.yml up -d
 ```
 
-Stopping or crashing Kuma alone does not notify the sidecar. The runtime treats the database as generic SQLite and does not depend on Uptime Kuma tables or accounts: any valid database can be restored or synced, and a newly created database is synced once the file is technically stable.
+Stopping or crashing Kuma alone does not notify the sidecar. The runtime treats the database as generic SQLite: any valid database can be restored or synced, and a newly created database is synced once the file is technically stable.
 
 The persistent `./uptime-kuma/data/kuma.db` is a synchronized replica, not a versioned or protected backup. Keep external backups; operator confirmation via `--accept-tmpfs-db` (or a deliberate tmpfs reset) decides which database wins after a restore failure.
 
