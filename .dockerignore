@@ -1,0 +1,13 @@
+# Files excluded from the build context; in particular, exclude persistent data
+# so docker build does not send upload/screenshots directories to the daemon.
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+uptime-kuma
+kuma-wrapper
+test
+*.md
+docker-compose.init.yml
+LICENSE

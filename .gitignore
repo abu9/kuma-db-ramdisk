@@ -1,0 +1,35 @@
+# Runtime data — never commit a live Uptime Kuma database
+uptime-kuma/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+kuma.db.tmp.*
+.kuma-sync-state
+
+# Test fixtures are allowed
+!test/**/*.db
+!test/**/*.db-*
+
+# Local overrides
+.env
+.env.*
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# Backups
+*.bak
+*.bak-*
+*.orig
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Python cache (created by py_compile or imports)
+__pycache__/
+*.pyc

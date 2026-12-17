@@ -1,0 +1,86 @@
+---
+# Self-contained example: run `docker compose -f docker-compose.init.yml up -d` from the
+# repository root; no extra initialization command is required.
+# If you already have your own orchestration, merge the wiring points from this file
+# instead of overwriting it directly.
+#
+# Fixed project name to avoid colliding with the default project name of existing
+# deployments on the same host.
+name: kuma-ramdisk
+
+services:
+  kuma-db-ramdisk:
+    build: .
+    container_name: kuma-db-ramdisk
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    environment:
+      # Only runtime tunable: periodic sync interval (minutes). All other behavior is fixed.
+      # Manual sync: docker exec kuma-db-ramdisk /entrypoint.sh --sync-now
+      SYNC_INTERVAL_MIN: "60"
+    volumes:
+      - kuma-data-ramdisk:/app/data
+      - ./uptime-kuma/data:/persist:rw
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Healthcheck is defined by the image (Dockerfile HEALTHCHECK) and is not overridden here.
+    # Read-only check: bootstrap completed (.ready) and no failure markers. Startup issues
+    # (tmpfs/permissions/WAL-SHM directories) fail fast in entrypoint during bootstrap (failure
+    # skips .ready, so health naturally goes red) and are not rechecked each tick. Never checks
+    # kuma.db (first boot Kuma creates it from the template itself), tmpfs/WAL/SHM, or sqlite3.
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:2-slim
+    container_name: uptime-kuma
+    restart: unless-stopped
+    # Startup gate is implemented by the wrapper waiting for /app/data/.ready: Compose
+    # depends_on only applies during `compose up`, not on daemon restart, host cold start,
+    # or `docker start`.
+    # service_started is used instead of service_healthy: DEGRADED states such as sync
+    # failure still allow Kuma to start (data is usable); only FAILED without .ready is
+    # blocked by the wrapper.
+    entrypoint: ["/bin/sh", "/opt/kuma/kuma-entrypoint.sh"]
+    command: ["node", "server/server.js"]
+    depends_on:
+      kuma-db-ramdisk:
+        condition: service_started
+        restart: true
+    environment:
+      # Let Kuma skip /setup-database and create db-config.json / template kuma.db itself.
+      UPTIME_KUMA_DB_TYPE: "sqlite"
+    ports:
+      - "3001:3001"
+    volumes:
+      # Startup wrapper (directory mount avoids a single-file bind mount being created as
+      # a directory when the source path is missing).
+      - ./kuma-wrapper:/opt/kuma:ro
+      - kuma-data-ramdisk:/app/data
+      # db-config.json is written into tmpfs by Kuma itself; do not use a single-file mount
+      # (Docker creates it as a directory when the source file is missing).
+      - ./uptime-kuma/data/upload:/app/data/upload:rw
+      - ./uptime-kuma/data/screenshots:/app/data/screenshots:rw
+      - ./uptime-kuma/data/docker-tls:/app/data/docker-tls:rw
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # Pure RAM volume: contents are cleared after a Docker daemon or host restart
+  # (intentional design tradeoff).
+  # No fixed tmpfs size cap: memory is allocated on demand up to the kernel/Docker default
+  # (typically half of host RAM). The runtime tmpfs guard still alerts at 85% usage.
+  # mode=0755 (not 1777): with host fs.protected_regular=2, an empty 1777 tmpfs can make
+  # Kuma running as root hit SQLITE_READONLY when writing its own database; both containers
+  # run as root by default.
+  kuma-data-ramdisk:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "mode=0755"
