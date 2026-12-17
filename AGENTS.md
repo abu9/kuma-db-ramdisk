@@ -10,9 +10,10 @@ documentation is [`README.CN.md`](README.CN.md).
   eMMC/SD writes; SQLite `kuma.db`, `kuma.db-wal`, and `kuma.db-shm` live in
   memory.
 - Commit changes to host `./uptime-kuma/data/kuma.db` via periodic sync,
-  `SIGTERM`/`SIGINT` final sync, and on-demand
-  `docker exec kuma-db-ramdisk /entrypoint.sh --sync-now`. There is no Docker
-  socket event watcher; Kuma stop/crash alone does not trigger a sync.
+  `SIGTERM`/`SIGINT` final sync, and the `--accept-tmpfs-db` trigger, which also
+  clears `.sync-hold` if present and triggers an immediate asynchronous sync.
+  There is no Docker socket event watcher; Kuma stop/crash alone does not
+  trigger a sync.
 - Unsynced changes may be lost on power loss or restart. With successful syncs,
   the normal data-loss window is about `SYNC_INTERVAL_MIN` (60 minutes by
   default); failures or abnormal shutdown have no hard upper bound.
@@ -37,8 +38,8 @@ documentation is [`README.CN.md`](README.CN.md).
   the image healthcheck; no runtime `curl`; build smoke tests cover rsync and
   `.backup`.
 - `entrypoint.sh`: single-file POSIX sh runtime: bootstrap/restore, sync hold,
-  periodic and signal sync, `--sync-now` / `--accept-tmpfs-db` protocol, failure
-  marker. Production paths are fixed at `/app/data` and `/persist`.
+  periodic/signal/triggered sync, `--accept-tmpfs-db` asynchronous trigger,
+  failure marker. Production paths are fixed at `/app/data` and `/persist`.
 - `kuma-wrapper/kuma-entrypoint.sh`: waits for `.ready` with no timeout, logs
   every 30s, exits on signals while waiting, then executes
   `/usr/bin/dumb-init -- "$@"`.
@@ -55,7 +56,6 @@ documentation is [`README.CN.md`](README.CN.md).
 ```bash
 docker compose -f docker-compose.init.yml up -d
 docker compose -f docker-compose.init.yml up -d --force-recreate kuma-db-ramdisk
-docker exec kuma-db-ramdisk /entrypoint.sh --sync-now
 docker exec kuma-db-ramdisk /entrypoint.sh --accept-tmpfs-db
 docker logs -f kuma-db-ramdisk
 docker logs uptime-kuma | grep kuma-entrypoint
@@ -115,10 +115,12 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   apart. Scheduling uses one in-memory last-attempt
   timestamp and `SYNC_INTERVAL_MIN`: periodic sync runs at most once per
   interval; skipped or failed attempts wait for the next normal interval.
-  Manual sync runs immediately and updates the timestamp. A restored DB waits
-  one interval before periodic write-back; a first Kuma-created DB becomes due
-  after the 10s stability check. Restart derives the schedule from PERSIST mtime
-  when present. A failed sync writes `/tmp/sync.failed`; success clears it.
+  A consumed trigger marker forces an immediate sync bypassing the interval and
+  updates the timestamp. A restored DB waits one interval before periodic
+  write-back; a first Kuma-created DB becomes due after the 10s stability check.
+  Restart derives the schedule from PERSIST mtime when present. Only an actual
+  sync failure writes `/tmp/sync.failed`; success clears it; skipped or blocked
+  attempts do not set it.
 - Seeding or rebuilding writes `/persist/kuma.db.tmp.$$` (never `/tmp`), rejects
   a directory at PERSIST, validates the temp file with `db_sane`, flushes it
   with `sync`, hard-links an existing DB to `kuma.db.corrupt-<ts>`, atomically
@@ -127,17 +129,15 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   `db_sane`, reseed; otherwise treat it as a normal failure. The source is not
   fully validated before incremental sync (only `magic_ok`).
 - `/app/data/.sync-hold` in tmpfs means a restore of existing PERSIST failed;
-  automatic sync must not overwrite PERSIST. It blocks periodic, manual, and
+  automatic sync must not overwrite PERSIST. It blocks periodic, triggered, and
   `SIGTERM`/`SIGINT` sync. It survives sidecar container restart while tmpfs
   persists and is cleared by successful restore or explicit
-  `--accept-tmpfs-db`. `--sync-now` does not bypass it.
-- Manual sync uses fixed request/result markers: the client clears stale
-  `/tmp/sync.result`, atomically creates `/tmp/sync.requested`, waits up to 300s
-  for `/tmp/sync.result`, prints `sync: <status>`, and exits 0 only for `ok`.
-  Concurrent clients share the result. The server handles a request within 15s,
-  writes one of `ok|failed|skipped|blocked`, and removes the request.
-  `--accept-tmpfs-db` clears the hold if present (printing `hold: cleared`) and
-  triggers the same immediate sync.
+  `--accept-tmpfs-db`.
+- `--accept-tmpfs-db` clears the hold if present (printing `hold: cleared`,
+  failing nonzero if removal fails), atomically creates `/tmp/sync.requested`,
+  and exits 0 immediately without waiting for or reporting sync status. The
+  server loop clears stale request markers while a hold exists; otherwise it
+  consumes the marker and forces an immediate sync within 15s.
 - Compose uses directory mount `./kuma-wrapper:/opt/kuma:ro`, entrypoint
   `/bin/sh /opt/kuma/kuma-entrypoint.sh`, and `depends_on` `service_started` +
   `restart: true`.
@@ -156,8 +156,9 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   PERSIST during restore.
 - Do not query Uptime Kuma schema or accounts, or block Kuma startup based on
   database content.
-- Do not let periodic, manual, or signal sync bypass `.sync-hold`; do not let
-  `--sync-now` clear the hold.
+- Do not let periodic, triggered, or signal sync bypass `.sync-hold`; only
+  `--accept-tmpfs-db` clears the hold. Do not reintroduce `--sync-now` or a
+  synchronous sync status/result protocol.
 - Do not add a full `quick_check` before every successful incremental
   `sqlite3_rsync`.
 - Do not move seed temp files out of `/persist` or restore `docker.sock` mounts,
@@ -179,7 +180,7 @@ check_tmpfs -> rm .ready -> sweep stale temp files
   `UPTIME_KUMA_DB_TYPE` support, and wrapper behavior; run
   `./test/run-wrapper-image.sh`.
 - Update `README.md`, `README.CN.md`, and this file when build/run commands,
-  manual sync, or container wiring change.
+  sync trigger behavior, or container wiring change.
 
 ```sh
 sh -n entrypoint.sh kuma-wrapper/kuma-entrypoint.sh test/*.sh
@@ -193,5 +194,5 @@ Runtime checks:
 docker exec kuma-db-ramdisk sh -c 'test -f /app/data/.ready && ! test -d /app/data/kuma.db-wal && ! test -d /app/data/kuma.db-shm'
 sqlite3 ./uptime-kuma/data/kuma.db 'PRAGMA quick_check;'
 docker compose -f docker-compose.init.yml ps
-docker exec kuma-db-ramdisk /entrypoint.sh --sync-now
+docker exec kuma-db-ramdisk sh -c 'test ! -e /app/data/.sync-hold && test ! -e /tmp/sync.failed'
 ```

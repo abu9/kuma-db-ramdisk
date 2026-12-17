@@ -4,7 +4,7 @@
 
 Run Uptime Kuma with `/app/data` on a Docker-managed tmpfs volume so SQLite keeps `kuma.db`, `kuma.db-wal`, and `kuma.db-shm` in memory, while a sidecar syncs consistent copies to the host. This reduces the constant database writes that wear out SD cards and eMMC storage on small self-hosted systems.
 
-> **Trade-off:** unsynced changes are lost on power loss, Docker daemon restart, or host reboot. With successful periodic syncs, the normal data-loss window is about one interval: 60 minutes by default (`SYNC_INTERVAL_MIN`). It can exceed one interval and has no hard upper bound when syncs keep failing or shutdown is abnormal. The sidecar also attempts a final sync on `SIGTERM`/`SIGINT` and supports manual sync.
+> **Trade-off:** unsynced changes are lost on power loss, Docker daemon restart, or host reboot. With successful periodic syncs, the normal data-loss window is about one interval: 60 minutes by default (`SYNC_INTERVAL_MIN`). It can exceed one interval and has no hard upper bound when syncs keep failing or shutdown is abnormal. The sidecar also attempts a final sync on `SIGTERM`/`SIGINT` and provides `--accept-tmpfs-db` to clear the hold and trigger an immediate asynchronous sync.
 
 ## Core Features
 
@@ -12,7 +12,7 @@ Run Uptime Kuma with `/app/data` on a Docker-managed tmpfs volume so SQLite keep
 - **Consistent copies:** A sidecar copies the live database consistently to `./uptime-kuma/data/kuma.db`.
 - **Fail-open startup, fail-closed sync:** Kuma starts once the tmpfs runtime environment is ready (`/app/data/.ready`). If restoring an existing persistent database fails, Kuma still starts while automatic synchronization is paused (`.sync-hold`) until the operator explicitly accepts the current tmpfs database.
 - **Generic SQLite handling:** Validation and synchronization operate on the database as a SQLite file, independent of Uptime Kuma schema or accounts.
-- **Low-write design:** Periodic sync, signal-driven final sync, and manual `--sync-now` avoid unnecessary flash writes.
+- **Low-write design:** Periodic sync, signal-driven final sync, and the explicit `--accept-tmpfs-db` trigger avoid unnecessary flash writes.
 - **Self-contained stack:** Docker Compose wires both services, the wrapper, and the tmpfs volume; the image defines the health check, and no separate init command or Docker socket access is needed.
 
 ## Quick Start
@@ -44,29 +44,15 @@ The sidecar health check should pass and Kuma should be running. Do not run this
 
 ## Usage & Configuration
 
-### Manual sync
+### Hold acceptance and immediate sync
 
-The sidecar handles the request within 15 seconds without waiting for the normal sync interval; the command waits up to 300 seconds.
-
-```bash
-docker exec kuma-db-ramdisk /entrypoint.sh --sync-now
-```
-
-| Output | Exit code | Meaning |
-| --- | --- | --- |
-| `sync: ok` | `0` | Persistent database updated |
-| `sync: failed` | `1` | Sync failed |
-| `sync: skipped` | `1` | No usable database |
-| `sync: blocked` | `1` | Sync hold is active after a failed restore |
-| `sync: timeout` | `1` | No response within 300 seconds |
-
-If restoring an existing persistent database failed at startup, the sidecar writes `/app/data/.sync-hold` and pauses all automatic writes to the persistent database. The health check reads that hold marker directly and reports degraded without removing `.ready`. `--sync-now` alone does not bypass the hold. After inspecting the situation and confirming that the current tmpfs database may replace the persistent one, clear the hold and request an immediate sync explicitly:
+`--accept-tmpfs-db` clears `/app/data/.sync-hold` if present (printing `hold: cleared`) and atomically requests an immediate asynchronous sync. The command exits immediately without waiting for or reporting a sync status. The sidecar handles the request within 15 seconds without waiting for the normal sync interval:
 
 ```bash
 docker exec kuma-db-ramdisk /entrypoint.sh --accept-tmpfs-db
 ```
 
-This clears the hold only if present, triggers one sync, prints the same `sync:` result, and exits `0` only for `ok`.
+If restoring an existing persistent database failed at startup, the sidecar writes `/app/data/.sync-hold` and pauses all automatic writes to the persistent database. The health check reads that hold marker directly and reports degraded without removing `.ready`. While the hold exists, periodic sync, `SIGTERM`/`SIGINT` final sync, and trigger requests are suppressed. After inspecting the situation and confirming that the current tmpfs database may replace the persistent one, use `--accept-tmpfs-db` to clear the hold and trigger an immediate sync. Sync outcomes are logged by the sidecar; an actual sync failure sets `/tmp/sync.failed` for the health check.
 
 ### Parameters
 
@@ -94,7 +80,7 @@ On startup, the sidecar fails fast only when `/app/data` is not tmpfs or when a 
 - If a persistent database exists, the sidecar snapshots it with `sqlite3 .backup` to a temporary file, validates generic SQLite sanity (regular file, magic, size at least 4096 bytes, `PRAGMA quick_check`), atomically installs it into tmpfs, and removes stale sidecars.
 - If that restore fails, the persistent database is left untouched, Kuma still starts, and `/app/data/.sync-hold` is written before `.ready`.
 
-While the hold exists, periodic sync, `SIGTERM`/`SIGINT` final sync, and `--sync-now` are blocked, and the health check is degraded without removing `.ready`. The hold survives a sidecar restart while the tmpfs volume persists; it is cleared by a successful restore or by explicit `--accept-tmpfs-db`. Reset the tmpfs volume to retry restore from the persistent database:
+While the hold exists, periodic sync, `SIGTERM`/`SIGINT` final sync, and trigger requests are suppressed, and the health check is degraded without removing `.ready`. The hold survives a sidecar restart while the tmpfs volume persists; it is cleared by a successful restore or by explicit `--accept-tmpfs-db`, which also triggers an immediate asynchronous sync. Reset the tmpfs volume to retry restore from the persistent database:
 
 ```bash
 docker compose -f docker-compose.init.yml down

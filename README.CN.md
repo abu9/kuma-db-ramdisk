@@ -4,7 +4,7 @@
 
 将 Uptime Kuma 的 `/app/data` 放在 Docker 管理的 tmpfs 卷上，使 SQLite 的 `kuma.db`、`kuma.db-wal` 和 `kuma.db-shm` 全部保存在内存中，同时由 sidecar（同步容器）将一致的数据副本同步到宿主机。这样可以减少持续的数据库写入，降低对小型自托管设备 SD 卡和 eMMC 的磨损。
 
-> **取舍：** 尚未同步的改动会在断电、Docker 守护进程重启或宿主机重启时丢失。正常周期同步成功时，数据丢失窗口约为一个同步周期：默认 60 分钟（`SYNC_INTERVAL_MIN`）。若同步持续失败或异常停机，窗口可能超过一个周期且没有硬上限。同步容器还会在收到 `SIGTERM`/`SIGINT` 时尝试最终同步，并支持手动同步。
+> **取舍：** 尚未同步的改动会在断电、Docker 守护进程重启或宿主机重启时丢失。正常周期同步成功时，数据丢失窗口约为一个同步周期：默认 60 分钟（`SYNC_INTERVAL_MIN`）。若同步持续失败或异常停机，窗口可能超过一个周期且没有硬上限。同步容器还会在收到 `SIGTERM`/`SIGINT` 时尝试最终同步，并提供 `--accept-tmpfs-db` 以清除暂停标记并触发立即的异步同步。
 
 ## 核心特性
 
@@ -12,7 +12,7 @@
 - **一致性同步：** 同步容器将运行中的数据库一致地复制到 `./uptime-kuma/data/kuma.db`。
 - **启动放行、同步保守：** tmpfs 运行环境就绪（`/app/data/.ready`）后 Kuma 即可启动。若恢复已有持久化数据库失败，Kuma 仍会启动，但自动同步会暂停（`.sync-hold`），直到操作者显式接受当前 tmpfs 数据库。
 - **通用 SQLite 处理：** 校验与同步将数据库视为 SQLite 文件，不依赖 Uptime Kuma 的表结构或账号。
-- **低写入：** 周期同步、信号触发的最终同步和手动 `--sync-now` 避免不必要的闪存写入。
+- **低写入：** 周期同步、信号触发的最终同步和显式的 `--accept-tmpfs-db` 触发避免不必要的闪存写入。
 - **开箱即用：** Docker Compose 已配置两个服务、启动包装器和 tmpfs 卷；健康检查由镜像定义；无需单独的初始化命令，也不需要访问 Docker socket。
 
 ## 快速开始
@@ -44,29 +44,15 @@ docker logs -f kuma-db-ramdisk
 
 ## 使用与配置
 
-### 手动同步
+### 接受暂停与立即同步
 
-执行 `--sync-now` 会在 15 秒内触发同步，不受常规同步间隔的影响；命令最多等待 300 秒。
-
-```bash
-docker exec kuma-db-ramdisk /entrypoint.sh --sync-now
-```
-
-| 输出 | 退出码 | 含义 |
-| --- | --- | --- |
-| `sync: ok` | `0` | 持久化数据库已更新 |
-| `sync: failed` | `1` | 同步失败 |
-| `sync: skipped` | `1` | 无可用数据库 |
-| `sync: blocked` | `1` | 恢复失败后处于同步暂停（hold）状态 |
-| `sync: timeout` | `1` | 300 秒内无响应 |
-
-若启动时恢复已有持久化数据库失败，同步容器会写入 `/app/data/.sync-hold`，暂停所有对持久化数据库的自动写入。健康检查直接读取该标记并报告降级，但不会移除 `.ready`。单独执行 `--sync-now` 不会绕过该暂停。确认当前 tmpfs 数据库可以替换持久化数据库后，可显式清除暂停并立即触发一次同步：
+`--accept-tmpfs-db` 在 `/app/data/.sync-hold` 存在时将其清除（输出 `hold: cleared`），并原子地请求一次立即的异步同步。命令会立即返回，不等待也不输出同步状态。同步容器会在 15 秒内处理该请求，不受常规同步间隔影响：
 
 ```bash
 docker exec kuma-db-ramdisk /entrypoint.sh --accept-tmpfs-db
 ```
 
-该命令仅在暂停标记存在时将其清除，并触发一次同步；输出与手动同步相同的 `sync:` 结果，仅 `ok` 时退出码为 `0`。
+若启动时恢复已有持久化数据库失败，同步容器会写入 `/app/data/.sync-hold`，暂停所有对持久化数据库的自动写入。健康检查直接读取该标记并报告降级，但不会移除 `.ready`。暂停标记存在期间，周期同步、`SIGTERM`/`SIGINT` 最终同步和触发请求都会被抑制。确认当前 tmpfs 数据库可以替换持久化数据库后，可通过 `--accept-tmpfs-db` 清除暂停并触发立即同步。同步结果由同步容器记录到日志；仅实际同步失败会写入 `/tmp/sync.failed` 供健康检查使用。
 
 ### 参数
 
@@ -94,7 +80,7 @@ docker exec kuma-db-ramdisk /entrypoint.sh --accept-tmpfs-db
 - 若持久化数据库存在，同步容器通过 `sqlite3 .backup` 将其快照到临时文件，进行通用 SQLite 校验（常规文件、魔数、大小至少 4096 字节、`PRAGMA quick_check`），再原子安装到 tmpfs 并清理旧 sidecar 文件。
 - 若恢复失败，持久化数据库保持原样，Kuma 仍可启动，并在 `.ready` 之前写入 `/app/data/.sync-hold`。
 
-暂停标记存在期间，周期同步、`SIGTERM`/`SIGINT` 最终同步和 `--sync-now` 都会被阻止；健康检查会显示降级，但不会移除 `.ready`。该标记在 tmpfs 卷保留期间跨同步容器重启仍然有效；成功恢复或显式执行 `--accept-tmpfs-db` 会将其清除。重置 tmpfs 卷可重新尝试从持久化数据库恢复：
+暂停标记存在期间，周期同步、`SIGTERM`/`SIGINT` 最终同步和触发请求都会被抑制；健康检查会显示降级，但不会移除 `.ready`。该标记在 tmpfs 卷保留期间跨同步容器重启仍然有效；成功恢复或显式执行 `--accept-tmpfs-db` 会将其清除，后者还会触发立即的异步同步。重置 tmpfs 卷可重新尝试从持久化数据库恢复：
 
 ```bash
 docker compose -f docker-compose.init.yml down

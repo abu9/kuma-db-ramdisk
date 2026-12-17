@@ -104,7 +104,7 @@ bad_sqlite_file() { # valid magic and size, but fails generic PRAGMA quick_check
 
 cleanup_procs() {
   pkill -f "$EP" 2>/dev/null || true
-  rm -f /tmp/sync.requested /tmp/sync.result /tmp/sync.requested.tmp.* /tmp/sync.result.tmp.* 2>/dev/null || true
+  rm -f /tmp/sync.requested /tmp/sync.requested.tmp.* 2>/dev/null || true
   rm -f "/tmp/sync.failed" 2>/dev/null || true
   sleep 0.2
 }
@@ -226,9 +226,11 @@ check "writes .ready"                      "[ -f '$D/.ready' ]"
 check "sets sync hold"                     "[ -f '$D/.sync-hold' ]"
 check "hold does not use sync.failed"      "[ ! -f '/tmp/sync.failed' ]"
 check "directory left untouched"           "[ -d '$P/kuma.db' ]"
-if sh "$EP" --sync-now >"$LOG/t6b-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual sync blocked (nonzero)"      "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t6b-client.log'"
-check "still a directory after manual sync" "[ -d '$P/kuma.db' ]"
+: >/tmp/sync.requested
+wait_for 30 "[ ! -e /tmp/sync.requested ]" || true
+check "hold clears stale trigger marker"    "[ ! -e /tmp/sync.requested ] && [ -f '$D/.sync-hold' ]"
+check "no sync attempted under hold"        "! grep -q 'sync(rsync):' '$LOG/t6b.log'"
+check "still a directory after trigger"     "[ -d '$P/kuma.db' ]"
 stop t6b
 
 echo "== T6c Persistent DB is a directory with existing tmpfs DB: sync fails, no seed, .ready =="
@@ -489,9 +491,10 @@ fixture "$D/kuma.db" 2
 sleep 2
 check "automatic sync suppressed under hold" "! grep -q 'sync(rsync):' '$LOG/t17.log'"
 check "persistent DB still unchanged"        "cmp -s '$TMP/t17-orig.db' '$P/kuma.db'"
-if sh "$EP" --sync-now >"$LOG/t17-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual --sync-now blocked (nonzero)"  "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t17-client.log'"
-check "manual --sync-now does not clear hold" "[ -f '$D/.sync-hold' ] && cmp -s '$TMP/t17-orig.db' '$P/kuma.db'"
+: >/tmp/sync.requested
+wait_for 30 "[ ! -e /tmp/sync.requested ]" || true
+check "trigger cleared while hold active"    "[ ! -e /tmp/sync.requested ] && [ -f '$D/.sync-hold' ]"
+check "trigger does not clear hold or sync"  "cmp -s '$TMP/t17-orig.db' '$P/kuma.db' && ! grep -q 'sync(rsync):' '$LOG/t17.log'"
 stop t17
 check "SIGTERM final sync blocked"           "grep -q 'SIGTERM received' '$LOG/t17.log' && grep -q 'sync: blocked by HOLD' '$LOG/t17.log'"
 check "persistent DB unchanged after SIGTERM" "cmp -s '$TMP/t17-orig.db' '$P/kuma.db'"
@@ -504,9 +507,10 @@ check "restart skips restore (tmpfs persists)" "grep -q 'restore: skip (tmpfs db
 check "hold still present after restart"        "[ -f '$D/.sync-hold' ]"
 check "restart keeps hold health signal"       "[ -f '$D/.sync-hold' ] && [ ! -f '/tmp/sync.failed' ]"
 check ".ready still present"                    "[ -f '$D/.ready' ]"
-if sh "$EP" --sync-now >"$LOG/t17b-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual sync still blocked after restart" "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t17b-client.log'"
-check "persistent DB still unchanged"           "cmp -s '$TMP/t17-orig.db' '$P/kuma.db'"
+: >/tmp/sync.requested
+wait_for 30 "[ ! -e /tmp/sync.requested ]" || true
+check "restart still clears triggers under hold" "[ ! -e /tmp/sync.requested ] && [ -f '$D/.sync-hold' ]"
+check "persistent DB still unchanged"           "cmp -s '$TMP/t17-orig.db' '$P/kuma.db' && ! grep -q 'sync(rsync):' '$LOG/t17b.log'"
 stop t17b
 
 echo "== T17c Tmpfs reset + next restore success does not leave a stale hold =="
@@ -546,26 +550,28 @@ check "no failure marker"                      "[ ! -f '/tmp/sync.failed' ]"
 check "restored DB intact"                     "[ \"\$('$SQLITE' '$D/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
 stop t17e
 
-echo "== T18 --accept-tmpfs-db clears hold and permits overwrite/sync =="
+echo "== T18 --accept-tmpfs-db clears hold and triggers async sync =="
 D="$TMP/t18/data"; P="$TMP/t18/persist"; mkdir -p "$D" "$P"
 printf 'this is not a sqlite database\n' >"$P/kuma.db"
 start t18 "$D" "$P"
 sleep 1
 check "hold set after restore failure" "[ -f '$D/.sync-hold' ]"
 fixture "$D/kuma.db" 2
-if sh "$EP" --sync-now >"$LOG/t18-blocked.log" 2>&1; then rc=0; else rc=$?; fi
-check "--sync-now alone is blocked" "[ '$rc' -ne 0 ] && grep -q '^sync: blocked$' '$LOG/t18-blocked.log'"
 if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t18-client.log" 2>&1; then rc=0; else rc=$?; fi
 check "--accept-tmpfs-db exits 0"          "[ '$rc' = 0 ]"
 check "reports hold cleared"               "grep -q '^hold: cleared$' '$LOG/t18-client.log'"
-check "triggers successful sync"           "grep -q '^sync: ok$' '$LOG/t18-client.log'"
+check "does not print sync status"         "! grep -q '^sync:' '$LOG/t18-client.log'"
+check "no result file created"             "[ ! -e /tmp/sync.result ]"
 check "hold marker removed"                "[ ! -e '$D/.sync-hold' ]"
+wait_for 100 "grep -q 'sync(rsync): ok' '$LOG/t18.log' 2>/dev/null && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;' 2>/dev/null)\" = 2 ]" || true
+check "sidecar logs trigger and sync"      "grep -q 'sync: trigger accepted' '$LOG/t18.log' && grep -q 'sync(rsync): ok' '$LOG/t18.log'"
+check "trigger marker consumed"            "[ ! -e /tmp/sync.requested ]"
 check "health failure marker cleared"      "[ ! -f '/tmp/sync.failed' ]"
 check "persistent DB replaced and intact"  "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ] && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
 check "no temp replica left behind"        "! ls '$P'/kuma.db.tmp.* >/dev/null 2>&1"
 stop t18
 
-echo "== T19 Fresh tmpfs DB with PERSIST users: manual sync allowed =="
+echo "== T19 Fresh tmpfs DB with PERSIST users: triggered sync allowed =="
 D="$TMP/t19/data"; P="$TMP/t19/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 3
 fixture "$D/kuma.db" 0
@@ -575,34 +581,40 @@ wait_for 30 "[ -f '$D/.ready' ]" || true
 check ".ready present"                     "[ -f '$D/.ready' ]"
 check "no hold marker"                     "[ ! -e '$D/.sync-hold' ]"
 check "recent PERSIST waits for interval before auto sync" "! grep -q 'sync(rsync):' '$LOG/t19.log'"
-if sh "$EP" --sync-now >"$LOG/t19-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual sync exits 0 and reports ok" "[ '$rc' = 0 ] && grep -q '^sync: ok$' '$LOG/t19-client.log'"
+if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t19-client.log" 2>&1; then rc=0; else rc=$?; fi
+check "trigger command exits 0 without status" "[ '$rc' = 0 ] && ! grep -q '^sync:' '$LOG/t19-client.log' && [ ! -e /tmp/sync.result ]"
+wait_for 100 "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;' 2>/dev/null)\" = 0 ] && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from user;' 2>/dev/null)\" = 0 ]" || true
 check "persistent DB overwritten with tmpfs data" "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 0 ] && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from user;')\" = 0 ]"
 stop t19
 
-echo "== T20 Manual sync --sync-now bypasses periodic schedule and updates persistent DB =="
+echo "== T20 Triggered sync via --accept-tmpfs-db bypasses periodic schedule =="
 D="$TMP/t20/data"; P="$TMP/t20/persist"; mkdir -p "$D" "$P"
 fixture "$P/kuma.db" 2
 fixture "$D/kuma.db" 2
 "$SQLITE" "$D/kuma.db" "INSERT INTO monitor(name,active) VALUES('new',1);"
 start t20 "$D" "$P"
 wait_for 30 "[ -f '$D/.ready' ]" || true
-if sh "$EP" --sync-now >"$LOG/t20-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual sync exits 0"              "[ '$rc' = 0 ]"
-check "manual sync prints sync: ok"      "grep -q '^sync: ok$' '$LOG/t20-client.log'"
+check "no automatic sync before trigger" "! grep -q 'sync(rsync):' '$LOG/t20.log'"
+if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t20-client.log" 2>&1; then rc=0; else rc=$?; fi
+check "trigger command exits 0"             "[ '$rc' = 0 ]"
+check "trigger command prints no status"    "! grep -q '^sync:' '$LOG/t20-client.log' && [ ! -e /tmp/sync.result ]"
+wait_for 100 "grep -q 'sync(rsync): ok' '$LOG/t20.log' 2>/dev/null && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;' 2>/dev/null)\" = 3 ]" || true
 check "persistent DB updated to 3 monitors" "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 3 ]"
 check "persistent DB remains intact"     "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ]"
-check "result file is plain status"          "[ \"\$(cat /tmp/sync.result 2>/dev/null)\" = ok ] && ! grep -q '=' /tmp/sync.result"
 check "request marker removed after processing" "[ ! -e /tmp/sync.requested ]"
 stop t20
 
-echo "== T21 Manual sync with no database: returns skipped and nonzero =="
+echo "== T21 Triggered sync with no database: skipped, no failure marker =="
 D="$TMP/t21/data"; P="$TMP/t21/persist"; mkdir -p "$D" "$P"
 start t21 "$D" "$P"
 wait_for 30 "[ -f '$D/.ready' ]" || true
-if sh "$EP" --sync-now >"$LOG/t21-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "manual sync exits nonzero (skipped)" "[ '$rc' -ne 0 ]"
-check "manual sync prints sync: skipped"  "grep -q '^sync: skipped$' '$LOG/t21-client.log'"
+if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t21-client.log" 2>&1; then rc=0; else rc=$?; fi
+check "trigger command still exits 0"     "[ '$rc' = 0 ]"
+wait_for 50 "grep -q 'sync: trigger accepted' '$LOG/t21.log' 2>/dev/null" || true
+check "logs skipped sync"                 "grep -q 'sync: skip (db missing)' '$LOG/t21.log'"
+check "server consumed trigger"           "grep -q 'sync: trigger accepted' '$LOG/t21.log'"
+check "skip does not set failure marker"  "[ ! -f '/tmp/sync.failed' ]"
+check "request marker consumed"           "[ ! -e /tmp/sync.requested ]"
 check "no persistent DB created"          "[ ! -f '$P/kuma.db' ]"
 stop t21
 
@@ -629,8 +641,9 @@ check ".ready present"                     "[ -f '$D/.ready' ]"
 check "no hold marker"                     "[ ! -e '$D/.sync-hold' ]"
 check "generic table present in tmpfs"     "[ \"\$('$SQLITE' '$D/kuma.db' 'select body from note;')\" = alpha ]"
 "$SQLITE" "$D/kuma.db" "INSERT INTO note(body) VALUES('beta');"
-if sh "$EP" --sync-now >"$LOG/t23-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "generic DB manual sync succeeds"    "[ '$rc' = 0 ] && grep -q '^sync: ok$' '$LOG/t23-client.log'"
+if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t23-client.log" 2>&1; then rc=0; else rc=$?; fi
+check "generic DB trigger command exits 0" "[ '$rc' = 0 ] && ! grep -q '^sync:' '$LOG/t23-client.log' && [ ! -e /tmp/sync.result ]"
+wait_for 100 "grep -q 'sync(rsync): ok' '$LOG/t23.log' 2>/dev/null && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from note;' 2>/dev/null)\" = 2 ]" || true
 check "persistent generic DB updated"      "[ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from note;')\" = 2 ]"
 check "persistent DB intact"               "[ \"\$('$SQLITE' '$P/kuma.db' 'PRAGMA quick_check;')\" = ok ]"
 stop t23
@@ -666,22 +679,27 @@ check "persistent DB untouched"                     "[ \"\$('$SQLITE' '$P/kuma.d
 check "no sync occurred"                            "! grep -q 'sync(rsync):' '$LOG/t24.log'"
 stop t24
 
-echo "== T25 Fixed manual markers: stale result cleared, empty request accepted =="
-D="$TMP/t25/data"; P="$TMP/t25/persist"; mkdir -p "$D" "$P"
+echo "== T25 --accept-tmpfs-db returns immediately without waiting for async sync =="
+D="$TMP/t25/data"; P="$TMP/t25/persist"; mkdir -p "$D" "$P" "$TMP/shim_slow"
 fixture "$P/kuma.db" 1
 fixture "$D/kuma.db" 2
-touch -d '2 hours ago' "$P/kuma.db"
-start t25 "$D" "$P"
+cat >"$TMP/shim_slow/sqlite3_rsync" <<EOF
+#!/bin/sh
+sleep 2
+exec "$RSYNC" "\$@"
+EOF
+chmod +x "$TMP/shim_slow/sqlite3_rsync"
+start t25 "$D" "$P" PATH="$TMP/shim_slow:$PATH"
 wait_for 30 "[ -f '$D/.ready' ]" || true
-wait_for 50 "grep -q 'sync(rsync): ok' '$LOG/t25.log' 2>/dev/null" || true
-printf 'failed\n' >/tmp/sync.result
-if sh "$EP" --sync-now >"$LOG/t25-client.log" 2>&1; then rc=0; else rc=$?; fi
-check "stale result cleared; manual sync exits 0" "[ '$rc' = 0 ] && grep -q '^sync: ok$' '$LOG/t25-client.log'"
-check "manual result is plain status" "[ \"\$(cat /tmp/sync.result 2>/dev/null)\" = ok ] && ! grep -Eq '^(id|status)=' /tmp/sync.result"
-rm -f /tmp/sync.result
-: >/tmp/sync.requested
-wait_for 50 "[ -f /tmp/sync.result ] && [ ! -e /tmp/sync.requested ]" || true
-check "empty fixed request marker handled" "[ ! -e /tmp/sync.requested ] && [ \"\$(cat /tmp/sync.result 2>/dev/null)\" = ok ]"
+check "no automatic sync before trigger" "! grep -q 'sync(rsync):' '$LOG/t25.log'"
+t0=$(date +%s)
+if DATA_DIR="$D" sh "$EP" --accept-tmpfs-db >"$LOG/t25-client.log" 2>&1; then rc=0; else rc=$?; fi
+t1=$(date +%s)
+check "trigger command exits 0 immediately" "[ '$rc' = 0 ] && [ $((t1-t0)) -le 1 ]"
+check "no status output or result file"     "! grep -q '^sync:' '$LOG/t25-client.log' && [ ! -e /tmp/sync.result ]"
+wait_for 150 "grep -q 'sync(rsync): ok' '$LOG/t25.log' 2>/dev/null && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;' 2>/dev/null)\" = 2 ]" || true
+check "async sync completes afterward"      "grep -q 'sync(rsync): ok' '$LOG/t25.log' && [ \"\$('$SQLITE' '$P/kuma.db' 'select count(*) from monitor;')\" = 2 ]"
+check "trigger marker consumed, no result"  "[ ! -e /tmp/sync.requested ] && [ ! -e /tmp/sync.result ]"
 stop t25
 
 echo

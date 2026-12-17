@@ -1,6 +1,6 @@
 #!/bin/sh
 # kuma-db-ramdisk: keep Uptime Kuma's /app/data on tmpfs and sync it back to the
-# persistent database periodically and on demand (`--sync-now` / `--accept-tmpfs-db`).
+# persistent database periodically, on signal, and via the `--accept-tmpfs-db` trigger.
 # Stay POSIX sh (Alpine /bin/sh); do not introduce extra daemons.
 set -eu
 
@@ -21,7 +21,6 @@ READY_FILE="$DATA_DIR/.ready"
 # with `--accept-tmpfs-db`.
 SYNC_HOLD_FILE="$DATA_DIR/.sync-hold"
 SYNC_REQUEST_FILE="/tmp/sync.requested"
-SYNC_RESULT_FILE="/tmp/sync.result"
 SYNC_FAIL_MARKER="/tmp/sync.failed"
 
 SYNC_INTERVAL_MIN="${SYNC_INTERVAL_MIN:-60}"     # Periodic sync interval (minutes)
@@ -29,48 +28,11 @@ CHECK_INTERVAL=15                                # Main loop interval (seconds)
 
 log() { echo "[$(date -Is)] $*"; }
 
-run_sync_client() {
-  # Clear any stale result, atomically publish the fixed request marker, then
-  # wait for the server's plain-status result file.
-  req_tmp="$SYNC_REQUEST_FILE.tmp.$$"
-  rm -f "$SYNC_RESULT_FILE" 2>/dev/null || true
-
-  if ! { : >"$req_tmp"; } 2>/dev/null; then
-    echo "sync: failed"
-    rm -f "$req_tmp" 2>/dev/null || true
-    return 1
-  fi
-  if ! mv -f "$req_tmp" "$SYNC_REQUEST_FILE" 2>/dev/null; then
-    echo "sync: failed"
-    rm -f "$req_tmp" 2>/dev/null || true
-    return 1
-  fi
-
-  deadline=$(( $(date +%s) + 300 ))
-  while :; do
-    if [ -f "$SYNC_RESULT_FILE" ]; then
-      res_status="$(head -n1 "$SYNC_RESULT_FILE" 2>/dev/null || true)"
-      case "$res_status" in
-        ok) echo "sync: ok"; return 0 ;;
-        failed|skipped|blocked) echo "sync: $res_status"; return 1 ;;
-      esac
-    fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      rm -f "$SYNC_REQUEST_FILE" "$SYNC_RESULT_FILE" 2>/dev/null || true
-      echo "sync: timeout"
-      return 1
-    fi
-    sleep 0.2 &
-    wait $! 2>/dev/null || true
-  done
-}
-
 case "${1:-}" in
-  --sync-now)
-    if run_sync_client; then exit 0; else exit 1; fi
-    ;;
   --accept-tmpfs-db)
     # Explicit operator acceptance: current tmpfs DB may replace the persistent DB.
+    # Clear the hold if present, atomically publish a trigger marker, and return
+    # immediately; the running sidecar performs the sync asynchronously.
     if [ -e "$SYNC_HOLD_FILE" ]; then
       if rm -f "$SYNC_HOLD_FILE" 2>/dev/null; then
         echo "hold: cleared"
@@ -79,7 +41,18 @@ case "${1:-}" in
         exit 1
       fi
     fi
-    if run_sync_client; then exit 0; else exit 1; fi
+    req_tmp="$SYNC_REQUEST_FILE.tmp.$$"
+    if ! { : >"$req_tmp"; } 2>/dev/null; then
+      rm -f "$req_tmp" 2>/dev/null || true
+      echo "trigger: failed to write $SYNC_REQUEST_FILE"
+      exit 1
+    fi
+    if ! mv -f "$req_tmp" "$SYNC_REQUEST_FILE" 2>/dev/null; then
+      rm -f "$req_tmp" 2>/dev/null || true
+      echo "trigger: failed to write $SYNC_REQUEST_FILE"
+      exit 1
+    fi
+    exit 0
     ;;
 esac
 
@@ -203,12 +176,6 @@ note_success() {
 
 note_failure() {
   printf '%s sync failed\n' "$(date -Is)" >"$SYNC_FAIL_MARKER" 2>/dev/null || true
-}
-
-write_sync_result() {
-  tmp="$SYNC_RESULT_FILE.tmp.$$"
-  printf '%s\n' "$1" >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; return 0; }
-  mv -f "$tmp" "$SYNC_RESULT_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -496,55 +463,33 @@ tick_first_db() {
   fi
 }
 
-finish_manual_request() {
-  m_manual="$1"
-  m_status="$2"
-  [ "$m_manual" = "1" ] || return 0
-  write_sync_result "$m_status"
-  rm -f "$SYNC_REQUEST_FILE" 2>/dev/null || true
-}
-
 tick_sync() {
-  manual=0
-  if [ -f "$SYNC_REQUEST_FILE" ]; then
-    manual=1
-  fi
-
   if [ -e "$SYNC_HOLD_FILE" ]; then
-    # Hold suppresses periodic, manual, and SIGTERM sync without blocking Kuma or .ready.
-    if [ "$manual" = "1" ]; then
-      log "sync: blocked by HOLD (manual request)"
-      finish_manual_request "$manual" "blocked"
-    fi
+    # Hold suppresses periodic, triggered, and SIGTERM sync without blocking Kuma or .ready.
+    rm -f "$SYNC_REQUEST_FILE" 2>/dev/null || true
     return 0
   fi
 
+  triggered=0
+  if [ -f "$SYNC_REQUEST_FILE" ]; then
+    triggered=1
+    rm -f "$SYNC_REQUEST_FILE" 2>/dev/null || true
+    log "sync: trigger accepted; syncing immediately"
+  fi
+
   # Periodic sync is due once SYNC_INTERVAL_SEC has passed since the last
-  # attempt (success, skip, or failure). Manual requests bypass the schedule.
-  if [ "$manual" != "1" ] && [ $((now_ts - last_attempt_ts)) -lt "$SYNC_INTERVAL_SEC" ]; then
+  # attempt (success, skip, or failure). Triggered syncs bypass the schedule.
+  if [ "$triggered" != "1" ] && [ $((now_ts - last_attempt_ts)) -lt "$SYNC_INTERVAL_SEC" ]; then
     return 0
   fi
 
   # sync_db may return non-zero (skipped, blocked, or failed); capture explicitly to avoid set -e.
   if sync_db; then rc=$SYNC_RC_OK; else rc=$?; fi
   last_attempt_ts="$now_ts"
-  case "$rc" in
-    "$SYNC_RC_OK")
-      status="ok"
-      ;;
-    "$SYNC_RC_SKIPPED")
-      status="skipped"
-      ;;
-    "$SYNC_RC_BLOCKED")
-      status="blocked"
-      ;;
-    *)
-      status="failed"
-      note_failure
-      ;;
-  esac
-
-  finish_manual_request "$manual" "$status"
+  # Only actual sync failures set the health failure marker.
+  if [ "$rc" = "$SYNC_RC_FAILED" ]; then
+    note_failure
+  fi
 }
 
 shutdown_handler() {
